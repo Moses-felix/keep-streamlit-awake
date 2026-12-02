@@ -1,24 +1,31 @@
 name: Keep Streamlit apps awake
 on:
   schedule:
-    - cron: "0 */4 * * *"   # toutes les 4 heures
-  workflow_dispatch:         # permet de le lancer à la main
+    - cron: "17 */6 * * *"   # filet de sécurité ; le vrai déclenchement vient de cron-job.org
+  workflow_dispatch:         # permet à cron-job.org (et à toi) de le lancer
+
+concurrency:
+  group: keep-awake
+  cancel-in-progress: false  # évite deux exécutions en même temps
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
       - name: Installer Playwright
         run: |
           pip install playwright
           playwright install --with-deps chromium
+
       - name: Réveiller les apps
         run: |
           python - <<'EOF'
-          import re
+          import os, re, sys
           from playwright.sync_api import sync_playwright
 
           URLS = [
@@ -26,25 +33,73 @@ jobs:
               "https://cleaner-dataset.streamlit.app/",
               "https://agent-interpreteur-resultat-fichier.streamlit.app/",
           ]
+          UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+          APP_SEL = '[data-testid="stApp"], [data-testid="stAppViewContainer"]'
+          os.makedirs("shots", exist_ok=True)
 
+          def app_running(page):
+              # L'app Streamlit tourne dans une iframe : on cherche dans toutes les frames
+              for f in page.frames:
+                  try:
+                      if f.locator(APP_SEL).count() > 0:
+                          return True
+                  except Exception:
+                      pass
+              return False
+
+          def wait_until(page, cond, seconds):
+              for _ in range(seconds):
+                  if cond():
+                      return True
+                  page.wait_for_timeout(1000)
+              return cond()
+
+          failures = 0
           with sync_playwright() as p:
               browser = p.chromium.launch()
+              ctx = browser.new_context(user_agent=UA, viewport={"width": 1280, "height": 900})
               for url in URLS:
-                  page = browser.new_page()
+                  page = ctx.new_page()
+                  name = re.sub(r"\W+", "_", url)
                   try:
-                      page.goto(url, timeout=120000)
-                      page.wait_for_timeout(5000)
+                      page.goto(url, timeout=120_000, wait_until="domcontentloaded")
                       btn = page.get_by_role("button", name=re.compile("get this app back up", re.I))
+
+                      # Attendre (max 45 s) soit le bouton de veille, soit l'app
+                      wait_until(page, lambda: btn.count() > 0 or app_running(page), 45)
+
                       if btn.count() > 0:
                           btn.first.click()
-                          print(f"RÉVEILLÉE : {url}")
-                          page.wait_for_timeout(60000)
+                          print(f"Endormie -> clic sur le bouton : {url}")
+
+                      # Vérifier que l'app s'affiche vraiment (max 4 min)
+                      ok = wait_until(page, lambda: app_running(page), 240)
+                      page.screenshot(path=f"shots/{name}.png", full_page=True)
+
+                      if ok:
+                          print(f"OK, app active : {url}")
+                          page.wait_for_timeout(15_000)  # garder la session ouverte un moment
                       else:
-                          print(f"Déjà active : {url}")
-                          page.wait_for_timeout(15000)
+                          print(f"ÉCHEC, l'app ne s'est pas affichée : {url}")
+                          failures += 1
                   except Exception as e:
                       print(f"ERREUR sur {url} : {e}")
+                      try:
+                          page.screenshot(path=f"shots/{name}_error.png")
+                      except Exception:
+                          pass
+                      failures += 1
                   finally:
                       page.close()
               browser.close()
+
+          sys.exit(1 if failures else 0)   # job rouge => e-mail de GitHub
           EOF
+
+      - name: Captures d'écran
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: shots/
